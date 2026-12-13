@@ -152,7 +152,7 @@ class UsbTransport:
         except Exception as exc:
             # pyusb signals USB timeout as USBError with errno ETIMEDOUT;
             # any other error (disconnect, stall, no device) is fatal.
-            if getattr(exc, "errno", None) == 110 or "timed out" in str(exc).lower():
+            if getattr(exc, "errno", None) == 110 or "timed out" in str(exc).lower() or "timeout" in str(exc).lower():
                 return b""
             raise TransportError(f"bulk IN 0x{self.ep_in:02x}: {exc}") from exc
         if data:

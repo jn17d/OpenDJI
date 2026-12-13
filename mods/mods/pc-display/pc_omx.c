@@ -484,7 +484,7 @@ int pc_omx_feed(pc_omx_t *o, const uint8_t *au, size_t len)
     o->in_i++;
     o->sent++;
     o->frames++;
-    if ((o->frames % 30) == 0)
+    if ((o->frames % 300) == 0)
         plog(o, "frames=%lu sent=%lu empty=%lu", o->frames, o->sent,
              o->empty_calls);
     feed_sub(o);

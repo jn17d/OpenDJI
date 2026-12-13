@@ -48,6 +48,13 @@ int main(void)
     put32(buf, 0);
     off = 0;
     assert(pc_display_parse(buf, 4, &off, &au, &alen) == -1);
+    /* OSD control frame */
+    put32(buf, 0xB4700004u);
+    buf[4] = 85; buf[5] = 2; buf[6] = 0x3A; buf[7] = 0x1E;
+    off = 0;
+    assert(pc_display_parse(buf, 7, &off, &au, &alen) == 0);
+    assert(pc_display_parse(buf, 8, &off, &au, &alen) == 2);
+    assert(alen == 4 && au == buf + 4 && au[0] == 85 && off == 8);
 
     printf("test_pc_display: OK\n");
     return 0;
