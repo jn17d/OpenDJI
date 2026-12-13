@@ -129,6 +129,8 @@ static int wait_state(pc_omx_t *o, OMX_HANDLETYPE h, int sink, OMX_STATETYPE st,
     volatile int *err = sink ? &o->sink_err : &o->dec_err;
     *ok = 0;
     *err = 0;
+    OMX_STATETYPE cur = OMX_StateInvalid;
+    (void)cur;
     OMX_ERRORTYPE e = o->api->SendCommand(h, OMX_CommandStateSet, st, NULL);
     if (e != OMX_ErrorNone) {
         plog(o, "state %d send failed: %d", (int)st, (int)e);
@@ -136,7 +138,18 @@ static int wait_state(pc_omx_t *o, OMX_HANDLETYPE h, int sink, OMX_STATETYPE st,
     }
     for (int i = 0; i < timeout_ms / 10; i++) {
         if (*ok) return 0;
-        if (*err) return -1;
+        /* Event-driven only: N3's extra_blending sink has an unreliable
+         * GetState (crashes mid-transition), so never poll it. SameState from
+         * the EventHandler means the component already sits in the target
+         * state; anything else is fatal. */
+        if (*err == (int)OMX_ErrorSameState) {
+            plog(o, "%s same-state %d, treating as reached", sink ? "sink" : "dec", (int)st);
+            return 0;
+        }
+        if (*err) {
+            plog(o, "%s event err %d waiting state %d", sink ? "sink" : "dec", *err, (int)st);
+            return -1;
+        }
         usleep(10 * 1000);
     }
     plog(o, "%s state %d timeout", sink ? "sink" : "dec", (int)st);
@@ -347,6 +360,20 @@ pc_omx_t *pc_omx_open(const pc_omx_api_t *api, pc_omx_log_fn log, void *ud)
                            &g_cbs);
         plog(o, "decoder fallback=%d", (int)e);
     }
+    /* N3 live finding: the vc8000d hardware decoder never completes
+     * Loaded->Idle in any supplier/order configuration, while the sink does.
+     * ODJI_PC_OMX_DECODER=ffmpeg skips it and uses the software decoder. */
+    {
+        const char *dec_sel = getenv("ODJI_PC_OMX_DECODER");
+        if (dec_sel && dec_sel[0] == 'f') {
+            api->FreeHandle(o->dec);
+            o->dec = NULL;
+            e = api->GetHandle(&o->dec,
+                               (OMX_STRING)"OMX.dji.video_decoder.avc.ffmpeg",
+                               o, &g_cbs);
+            plog(o, "decoder forced ffmpeg=%d", (int)e);
+        }
+    }
     if (e != OMX_ErrorNone || !o->dec) goto fail;
 
     e = api->GetHandle(&o->sink,
@@ -421,10 +448,52 @@ pc_omx_t *pc_omx_open(const pc_omx_api_t *api, pc_omx_log_fn log, void *ud)
     if (e != OMX_ErrorNone) goto fail;
     o->tunnel = 1;
 
-    if (wait_state(o, o->dec, 0, OMX_StateIdle, 5000) != 0) goto fail;
-    if (wait_state(o, o->sink, 1, OMX_StateIdle, 5000) != 0) goto fail;
-    if (wait_state(o, o->dec, 0, OMX_StateExecuting, 5000) != 0) goto fail;
-    if (wait_state(o, o->sink, 1, OMX_StateExecuting, 5000) != 0) goto fail;
+    /* Some IL cores require an explicit buffer-supplier role on the tunnel
+     * before Idle, else the non-supplier side allocates nothing and the state
+     * transition never completes. Selectable for on-device testing:
+     *   ODJI_PC_OMX_SUPPLIER=o  dec out port supplies  (OMX_BufferSupplyOutput)
+     *   ODJI_PC_OMX_SUPPLIER=i  sink main supplies     (OMX_BufferSupplyInput)
+     *   unset                   E420Z behaviour (no explicit role) */
+    {
+        const char *sup = getenv("ODJI_PC_OMX_SUPPLIER");
+        if (sup && (sup[0] == 'o' || sup[0] == 'O' || sup[0] == 'i' || sup[0] == 'I')) {
+            OMX_PARAM_BUFFERSUPPLIERTYPE bs;
+            memset(&bs, 0, sizeof bs);
+            bs.nSize = sizeof bs;
+            bs.nVersion.s.nVersionMajor = 1;
+            if (sup[0] == 'o' || sup[0] == 'O') {
+                bs.nPortIndex = o->out_port;
+                bs.eBufferSupplier = OMX_BufferSupplyOutput;
+                e = api->SetParameter(o->dec, OMX_IndexParamCompBufferSupplier, &bs);
+                plog(o, "supplier dec-out=%d (%d)", (int)e, (int)bs.eBufferSupplier);
+            } else {
+                bs.nPortIndex = o->sink_main;
+                bs.eBufferSupplier = OMX_BufferSupplyInput;
+                e = api->SetParameter(o->sink, OMX_IndexParamCompBufferSupplier, &bs);
+                plog(o, "supplier sink-main=%d (%d)", (int)e, (int)bs.eBufferSupplier);
+            }
+        }
+    }
+
+    {
+        int idle_ms = 5000;
+        const char *ms = getenv("ODJI_PC_OMX_IDLE_MS");
+        if (ms) idle_ms = atoi(ms);
+        if (idle_ms < 1000) idle_ms = 1000;
+        /* ODJI_PC_OMX_IDLE_ORDER=sink: sink Idle before dec Idle — some cores
+         * only complete the tunnelled transition once the partner allocated. */
+        const char *ord = getenv("ODJI_PC_OMX_IDLE_ORDER");
+        int sink_first = ord && (ord[0] == 's' || ord[0] == 'S');
+        if (sink_first) {
+            if (wait_state(o, o->sink, 1, OMX_StateIdle, idle_ms) != 0) goto fail;
+            if (wait_state(o, o->dec, 0, OMX_StateIdle, idle_ms) != 0) goto fail;
+        } else {
+            if (wait_state(o, o->dec, 0, OMX_StateIdle, idle_ms) != 0) goto fail;
+            if (wait_state(o, o->sink, 1, OMX_StateIdle, idle_ms) != 0) goto fail;
+        }
+        if (wait_state(o, o->dec, 0, OMX_StateExecuting, idle_ms) != 0) goto fail;
+        if (wait_state(o, o->sink, 1, OMX_StateExecuting, idle_ms) != 0) goto fail;
+    }
 
     o->ready = 1;
     for (int i = 0; i < o->n_sub; i++) feed_sub(o);
@@ -566,6 +635,10 @@ static OMX_ERRORTYPE w_sendcmd(OMX_HANDLETYPE h, OMX_COMMANDTYPE c, OMX_U32 i,
 {
     return OMX_SendCommand(h, c, i, p);
 }
+static OMX_ERRORTYPE w_getstate(OMX_HANDLETYPE h, OMX_STATETYPE *s)
+{
+    return OMX_GetState(h, s);
+}
 static OMX_ERRORTYPE w_alloc(OMX_HANDLETYPE h, OMX_BUFFERHEADERTYPE **b,
                              OMX_U32 port, OMX_PTR app, OMX_U32 size)
 {
@@ -611,6 +684,7 @@ int pc_omx_api_load(pc_omx_api_t *api)
     api->SetParameter = w_setparam;
     api->GetParameter = w_getparam;
     api->SendCommand = w_sendcmd;
+    api->GetState = w_getstate;
     api->AllocateBuffer = w_alloc;
     api->FreeBuffer = w_free;
     api->EmptyThisBuffer = w_empty;

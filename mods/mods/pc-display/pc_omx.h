@@ -53,6 +53,7 @@ typedef struct {
                                 OMX_BUFFERHEADERTYPE *);
     OMX_ERRORTYPE (*EmptyThisBuffer)(OMX_HANDLETYPE, OMX_BUFFERHEADERTYPE *);
     OMX_ERRORTYPE (*FillThisBuffer)(OMX_HANDLETYPE, OMX_BUFFERHEADERTYPE *);
+    OMX_ERRORTYPE (*GetState)(OMX_HANDLETYPE, OMX_STATETYPE *);
 } pc_omx_api_t;
 
 typedef struct pc_omx pc_omx_t;
